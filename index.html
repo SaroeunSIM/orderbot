@@ -457,6 +457,10 @@
         var e = h('option', { value: o[0], text: o[1] }); if (v.SHOW_ORDERS === o[0]) e.selected = true; return e;
       }));
       show.onchange = function () { v.SHOW_ORDERS = show.value; };
+      var nudgeWho = h('select', null, [['last', 'Only who ordered last time'], ['all', 'Everyone not answered']].map(function (o) {
+        var e = h('option', { value: o[0], text: o[1] }); if ((v.NUDGE_WHO || 'last') === o[0]) e.selected = true; return e;
+      }));
+      nudgeWho.onchange = function () { v.NUDGE_WHO = nudgeWho.value; };
       var late = h('select', null, [['ask', 'Ask me to approve'], ['no', 'Refuse']].map(function (o) {
         var e = h('option', { value: o[0], text: o[1] }); if (v.LATE_ORDERS === o[0]) e.selected = true; return e;
       }));
@@ -468,6 +472,7 @@
         h('div', { cls: 'fl' }, h('span', null, 'Remind me to pick after (min)', h('div', { cls: 'muted', style: 'font-size:12px', text: 'Blank = no reminder' })), remind),
         h('div', { cls: 'fl' }, h('span', { text: 'Team always gets at least (min)' }), minOrd),
         h('div', { cls: 'fl' }, h('span', { text: 'Team sees in the group' }), show),
+        h('div', { cls: 'fl' }, h('span', null, 'Reminder mentions', h('div', { cls: 'muted', style: 'font-size:12px', text: 'The "still joining?" message before cut-off' })), nudgeWho),
         h('div', { cls: 'fl' }, h('span', { text: 'Orders after cut-off' }), late),
         h('div', { cls: 'fl' }, h('span', { text: 'Sugar buttons (%)' }), sugar)));
 
