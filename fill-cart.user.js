@@ -1,0 +1,223 @@
+// ==UserScript==
+// @name         Order Bot — Fill E-Get cart
+// @description  Adds the team's round to your E-Get cart. Runs only on links from the Order Bot (#ob=…). You still check the cart and pay yourself.
+// @version      1.0
+// @match        https://takeaway.e-gets.com/*
+// @run-at       document-idle
+// @grant        GM.xmlHttpRequest
+// @inject-into  content
+// ==/UserScript==
+/*
+ * How it works
+ *   The bot's "🛒 Fill cart" button opens the shop page with a marker:
+ *     …/shop?shop_id=34777#ob=C-20261207.ab12cd34&api=https%3A%2F%2Fscript.google.com%2F…
+ *   Only then does this script run. It asks the bot for the round's items
+ *   (item names, size, sugar and quantity — no names of people), then for each
+ *   one taps SELECT → the options → quantity → ADD TO CART, like you would.
+ *   It never taps Payment or ORDER NOW.
+ */
+(function () {
+  'use strict';
+  var hash = location.hash || '';
+  var mOb = hash.match(/[#&]ob=([^&]+)/);
+  if (!mOb) return;                                   // normal browsing: do nothing
+  var mApi = hash.match(/[#&]api=([^&]+)/);
+  var rid = decodeURIComponent(mOb[1]).split('.')[0];
+  var sig = decodeURIComponent(mOb[1]).split('.')[1] || '';
+  var api = mApi ? decodeURIComponent(mApi[1]) : '';
+  // Remove the marker at once, so reloading the page can't add everything twice.
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  try { if (sessionStorage.getItem('ob_filled_' + rid)) return showDone('Already filled for this round. Reopen the link from Telegram to fill again.'); } catch (e) {}
+
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+  var txt = function (e) { return (e && e.textContent || '').replace(/\s+/g, ' ').trim(); };
+  var low = function (s) { return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim(); };
+  // Pop-ups are position:fixed, so offsetParent is always null for them — check size and place instead.
+  var visible = function (e) {
+    if (!e) return false;
+    for (var n = e; n && n.nodeType === 1; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    }
+    var r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.top < innerHeight && r.bottom > 0;
+  };
+  var esc = function (s) { return String(s).replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); };
+
+  // ---- small panel at the top of the page -----------------------------------
+  var panel = document.createElement('div');
+  panel.style.cssText = 'position:fixed;left:10px;right:10px;top:10px;z-index:2147483647;background:#17212b;color:#f5f5f5;' +
+    'font:15px/1.45 -apple-system,system-ui,sans-serif;border-radius:14px;padding:12px 14px;box-shadow:0 10px 30px rgba(0,0,0,.35);max-height:70vh;overflow:auto';
+  function say(html) { panel.innerHTML = html; if (!panel.parentNode) document.body.appendChild(panel); }
+  function closeBtn() { return '<div style="text-align:right;margin-top:8px"><button id="ob-x" style="background:#2b5278;color:#fff;border:0;border-radius:9px;padding:7px 14px;font:inherit">OK</button></div>'; }
+  function wireClose() { var b = document.getElementById('ob-x'); if (b) b.onclick = function () { panel.remove(); }; }
+  function showDone(msg) { say('🛒 ' + esc(msg) + closeBtn()); wireClose(); }
+
+  function cartCount() { var m = (document.body.innerText || '').match(/(\d+)\s*Items?\s*Discount/i); return m ? Number(m[1]) : 0; }
+  function ask(html, yes, no) {
+    return new Promise(function (done) {
+      say(html + '<div style="text-align:right;margin-top:10px">' +
+        '<button id="ob-no" style="background:transparent;color:#9fb0c0;border:0;padding:7px 12px;font:inherit">' + esc(no) + '</button>' +
+        '<button id="ob-yes" style="background:#2b5278;color:#fff;border:0;border-radius:9px;padding:7px 14px;font:inherit">' + esc(yes) + '</button></div>');
+      document.getElementById('ob-yes').onclick = function () { done(true); };
+      document.getElementById('ob-no').onclick = function () { done(false); };
+    });
+  }
+
+  // ---- ask the bot for the items ---------------------------------------------
+  function getData() {
+    var body = JSON.stringify({ ob_app: 1, op: 'cart', rid: rid, sig: sig });
+    if (typeof GM !== 'undefined' && GM.xmlHttpRequest) {
+      return new Promise(function (ok, bad) {
+        GM.xmlHttpRequest({ method: 'POST', url: api, data: body, headers: { 'Content-Type': 'text/plain' },
+          onload: function (r) { try { ok(JSON.parse(r.responseText)); } catch (e) { bad(new Error('Bad answer from the bot')); } },
+          onerror: function () { bad(new Error('Could not reach the bot')); } });
+      });
+    }
+    return fetch(api, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: body }).then(function (r) { return r.json(); });
+  }
+
+  // ---- find an item on the page (loads other tabs if needed) -----------------
+  function cardNow(name) {
+    var want = low(name);
+    return [].filter.call(document.querySelectorAll('.goods-item'), function (g) {
+      return low(txt(g.querySelector('.goods-title'))) === want;
+    })[0] || null;
+  }
+  async function findCard(name) {
+    var c = cardNow(name);
+    if (c) return c;
+    var tabs = [].slice.call(document.querySelectorAll('.van-tab'));
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].click();
+      await sleep(700);
+      c = cardNow(name);
+      if (c) return c;
+      for (var k = 0; k < 6; k++) {                    // long lists load more as you scroll
+        var all = document.querySelectorAll('.goods-item'), before = all.length;
+        if (all.length) all[all.length - 1].scrollIntoView();
+        await sleep(400);
+        c = cardNow(name);
+        if (c) return c;
+        if (document.querySelectorAll('.goods-item').length === before) break;   // nothing more to load
+      }
+    }
+    return null;
+  }
+
+  async function waitPop() {
+    for (var i = 0; i < 20; i++) {
+      var p = [].filter.call(document.querySelectorAll('.goods-sku-pop'), visible)[0];
+      if (p) return p;
+      await sleep(150);
+    }
+    return null;
+  }
+
+  // ---- pick the options in the SELECT pop-up ---------------------------------
+  function chooseOptions(pop, line, warn) {
+    var parts = String(line.opts || '').split(/\s*,\s*/).map(low).filter(Boolean);
+    [].forEach.call(pop.querySelectorAll('.sku-type'), function (grp) {
+      var gname = txt(grp.querySelector('h5'));
+      var cells = [].slice.call(grp.querySelectorAll('.van-cell'));
+      var label = function (c) { return txt(c.querySelector('.van-cell__title')); };
+      var isOn = function (c) { return !!c.querySelector('.van-radio__icon--checked, .van-checkbox__icon--checked'); };
+      var pickCell = function (c) { if (!isOn(c)) c.click(); };
+      var hits = [];
+      if (/sugar|sweet|ស្ករ/i.test(gname)) {
+        if (line.sugar === '' || line.sugar === null || line.sugar === undefined) { warn.push('no sugar chosen — left as ' + (cells.filter(isOn).map(label)[0] || '?')); return; }
+        hits = cells.filter(function (c) { var n = label(c).match(/\d+/); return n && Number(n[0]) === Number(line.sugar); });
+        if (!hits.length) { warn.push('sugar ' + line.sugar + '% not offered here'); return; }
+      } else if (/\bice\b|temp|hot|cold|ទឹកកក/i.test(gname)) {
+        var ice = low(line.ice);
+        if (!ice) return;
+        hits = cells.filter(function (c) { return low(label(c)) === ice; });
+        if (!hits.length) hits = cells.filter(function (c) { return low(label(c)).indexOf(ice) > -1 || ice.indexOf(low(label(c))) > -1; });
+        if (!hits.length) { warn.push(gname + ' "' + line.ice + '" not offered'); return; }
+      } else {
+        var g = low(gname);
+        hits = cells.filter(function (c) {
+          var v = low(label(c));
+          return parts.some(function (p) { return p === v || p === g + ' ' + v || (p.indexOf(g) === 0 && p.slice(g.length).trim() === v); });
+        });
+        if (!hits.length) return;                      // nothing asked: keep the shop's default
+      }
+      if (/checkbox/.test(grp.className)) hits.forEach(pickCell);
+      else pickCell(hits[0]);
+    });
+  }
+
+  async function addLine(line) {
+    var warn = [];
+    var card = await findCard(line.name);
+    if (!card) return { ok: false, why: 'not found on this page' };
+    card.scrollIntoView({ block: 'center' });
+    await sleep(350);
+    var select = [].filter.call(card.querySelectorAll('*'), function (e) { return !e.children.length && txt(e) === 'SELECT'; })[0];
+    if (select) {
+      select.click();
+      var pop = await waitPop();
+      if (!pop) return { ok: false, why: 'options did not open' };
+      await sleep(250);
+      chooseOptions(pop, line, warn);
+      await sleep(200);
+      var plus = pop.querySelector('.stepper-plus');
+      for (var q = 1; q < line.qty && plus; q++) { plus.click(); await sleep(150); }
+      var add = [].filter.call(pop.querySelectorAll('button'), function (b) { return /add.?to.?cart/i.test(txt(b)) || /add-cart/.test(b.className); })[0];
+      if (!add) return { ok: false, why: 'no ADD TO CART button' };
+      add.click();
+      for (var w = 0; w < 15 && visible(pop); w++) await sleep(150);
+      if (visible(pop)) {                              // still open: a required choice is missing
+        var x = [].filter.call(document.querySelectorAll('.van-popup__close-icon'), visible)[0];
+        if (x) x.click();
+        return { ok: false, why: 'the shop needs a choice I could not make' };
+      }
+    } else {
+      var p2 = card.querySelector('.stepper-plus');
+      if (!p2) return { ok: false, why: 'no add button' };
+      for (var k = 0; k < line.qty; k++) { p2.click(); await sleep(450); }
+      if (line.sugar !== '' && line.sugar !== undefined && line.sugar !== null) warn.push('this item has no sugar option — ask the shop in the note if needed');
+    }
+    await sleep(500);
+    return { ok: true, warn: warn };
+  }
+
+  // ---- run ---------------------------------------------------------------------
+  (async function () {
+    say('🛒 <b>Filling your cart…</b><br>Getting the order from the bot.');
+    var d;
+    try { d = await getData(); } catch (e) { return showDone('Could not get the order: ' + e.message); }
+    if (!d || !d.ok) return showDone((d && d.error) || 'The bot did not send the order.');
+    var lines = d.lines || [];
+    if (!lines.length) return showDone('Nothing to add — nobody ordered in this round.');
+    for (var t = 0; t < 30 && !document.querySelector('.goods-item'); t++) await sleep(300);   // page still loading
+    await sleep(800);                                  // let the cart bar appear
+
+    // Something already in the cart? Ask first, so nothing is ordered twice.
+    var inCart = cartCount();
+    if (inCart) {
+      var go = await ask('🛒 Your cart already has <b>' + inCart + ' item' + (inCart === 1 ? '' : 's') + '</b>.<br>' +
+                         'Add the round (' + lines.reduce(function (a, l) { return a + Number(l.qty || 1); }, 0) + ' items) on top?', 'Add anyway', 'Cancel');
+      if (!go) return showDone('Nothing added. Empty the cart first (🗑 in the cart), then open the link from Telegram again.');
+    }
+
+    var done = [], bad = [];
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      say('🛒 <b>Filling your cart…</b> ' + (i + 1) + '/' + lines.length + '<br>' + esc(l.qty + '× ' + l.name));
+      var r;
+      try { r = await addLine(l); } catch (e) { r = { ok: false, why: String(e.message || e) }; }
+      (r.ok ? done : bad).push({ l: l, r: r });
+    }
+    try { sessionStorage.setItem('ob_filled_' + rid, '1'); } catch (e) {}
+
+    var desc = function (l) { return esc(l.qty + '× ' + l.name + (l.opts ? ' · ' + l.opts : '') + (l.sugar !== '' && l.sugar !== undefined ? ' · sugar ' + l.sugar : '')); };
+    var html = '<b>' + (bad.length ? '⚠️' : '✅') + ' Added ' + done.length + ' of ' + lines.length + '</b> — ' + esc(d.shop || '') + '<div style="margin-top:6px;font-size:14px">' +
+      done.map(function (x) { return '✓ ' + desc(x.l) + (x.r.warn.length ? '<br><span style="color:#f5b544">&nbsp;&nbsp;⚠️ ' + esc(x.r.warn.join('; ')) + '</span>' : ''); }).join('<br>') +
+      (bad.length ? '<br>' + bad.map(function (x) { return '<span style="color:#ff8a80">✗ ' + desc(x.l) + ' — ' + esc(x.r.why) + '</span>'; }).join('<br>') : '') +
+      (d.notes && d.notes.length ? '<br><br>📝 Notes for the shop: ' + esc(d.notes.join(' · ')) : '') +
+      '</div><div style="margin-top:8px;color:#9fb0c0;font-size:13px">Check the cart, then tap Payment yourself.</div>' + closeBtn();
+    say(html);
+    wireClose();
+  })();
+})();
