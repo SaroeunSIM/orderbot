@@ -1,8 +1,9 @@
 // ==UserScript==
-// @name         Order Bot — Fill E-Get cart
-// @description  Adds the team's round to your E-Get cart. Runs only on links from the Order Bot (#ob=…). You still check the cart and pay yourself.
-// @version      1.0
+// @name         Order Bot — Fill cart (E-Get, Grab)
+// @description  Adds the team's round to your E-Get or Grab cart. Runs only on links from the Order Bot (#ob=…). You still check the cart and pay yourself.
+// @version      1.1
 // @match        https://takeaway.e-gets.com/*
+// @match        https://food.grab.com/*
 // @run-at       document-idle
 // @grant        GM.xmlHttpRequest
 // @inject-into  content
@@ -13,8 +14,9 @@
  *     …/shop?shop_id=34777#ob=C-20261207.ab12cd34&api=https%3A%2F%2Fscript.google.com%2F…
  *   Only then does this script run. It asks the bot for the round's items
  *   (item names, size, sugar and quantity — no names of people), then for each
- *   one taps SELECT → the options → quantity → ADD TO CART, like you would.
- *   It never taps Payment or ORDER NOW.
+ *   one taps SELECT → the options → quantity → ADD TO CART (E-Get) or the
+ *   quick-add + (Grab), like you would. It never taps Payment, ORDER NOW or
+ *   Review Order.
  */
 (function () {
   'use strict';
@@ -53,7 +55,64 @@
   function wireClose() { var b = document.getElementById('ob-x'); if (b) b.onclick = function () { panel.remove(); }; }
   function showDone(msg) { say('🛒 ' + esc(msg) + closeBtn()); wireClose(); }
 
-  function cartCount() { var m = (document.body.innerText || '').match(/(\d+)\s*Items?\s*Discount/i); return m ? Number(m[1]) : 0; }
+  var GRAB = /(^|\.)food\.grab\.com$/.test(location.hostname);
+  function cartCount() {
+    if (GRAB) return Number(txt(document.querySelector('[class*="FoodCartTip"]')) || 0);
+    var m = (document.body.innerText || '').match(/(\d+)\s*Items?\s*Discount/i); return m ? Number(m[1]) : 0;
+  }
+
+  // ---- Grab (food.grab.com) ----------------------------------------------------
+  // Every dish card has a quick-add button: tap once = 1 in the basket, then a
+  // − n + stepper appears. Grab pages may be in English or Khmer, so the bot
+  // sends every name it knows for the dish.
+  function grabCard(names) {
+    var want = (names || []).map(low).filter(Boolean);
+    return [].filter.call(document.querySelectorAll('[class*="menuItem___"]'), function (mi) {
+      return want.indexOf(low(txt(mi.querySelector('[class*="itemNameTitle"]')))) > -1;
+    })[0] || null;
+  }
+  function grabCloseDialogs() {
+    [].forEach.call(document.querySelectorAll('.ant-modal-close, [aria-label="Close"], [class*="closeButton"]'), function (b) { if (visible(b)) b.click(); });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
+  }
+  async function grabAdd(line) {
+    var warn = [];
+    var names = (line.names && line.names.length ? line.names : [line.name]);
+    var card = grabCard(names);
+    for (var t = 0; !card && t < 10; t++) {                   // long menus draw as you scroll
+      window.scrollBy(0, innerHeight); await sleep(300); card = grabCard(names);
+    }
+    if (!card) return { ok: false, why: 'not found on this page' };
+    if (/disable/i.test(String(card.className))) return { ok: false, why: 'sold out' };
+    card.scrollIntoView({ block: 'center' });
+    await sleep(350);
+    var qa = card.querySelector('[class*="quickAdder"]');
+    var btn = qa && qa.querySelector('[class*="quickAddButton"]');
+    if (!btn) return { ok: false, why: 'no add button' };
+    var have = Number(txt(qa.querySelector('.quantity')) || 0);
+    var todo = Number(line.qty) || 1;
+    if (!have) {
+      var before = cartCount();
+      btn.click();
+      await sleep(1300);
+      if (cartCount() === before) {                           // a choices window (or a question) opened instead
+        grabCloseDialogs();
+        return { ok: false, why: 'this dish asks for choices — add it yourself' };
+      }
+      todo--;
+    }
+    for (var q = 0; q < todo; q++) {
+      var inc = qa.querySelector('.btn.inc');
+      if (!inc) { btn.click(); await sleep(500); inc = qa.querySelector('.btn.inc'); }
+      if (!inc) { warn.push('could only add ' + (Number(line.qty) - todo + q) + ' — fix the number in the basket'); break; }
+      inc.click();
+      await sleep(900);
+    }
+    if (line.opts || (line.sugar !== '' && line.sugar !== undefined && line.sugar !== null)) {
+      warn.push('choices (' + [line.opts, line.sugar !== '' && line.sugar !== undefined ? 'sugar ' + line.sugar : ''].filter(Boolean).join(', ') + ') not set — check in the basket');
+    }
+    return { ok: true, warn: warn };
+  }
   function ask(html, yes, no) {
     return new Promise(function (done) {
       say(html + '<div style="text-align:right;margin-top:10px">' +
@@ -78,10 +137,10 @@
   }
 
   // ---- find an item on the page (loads other tabs if needed) -----------------
-  function cardNow(name) {
-    var want = low(name);
+  function cardNow(names) {
+    var want = [].concat(names).map(low).filter(Boolean);
     return [].filter.call(document.querySelectorAll('.goods-item'), function (g) {
-      return low(txt(g.querySelector('.goods-title'))) === want;
+      return want.indexOf(low(txt(g.querySelector('.goods-title')))) > -1;
     })[0] || null;
   }
   async function findCard(name) {
@@ -148,8 +207,9 @@
   }
 
   async function addLine(line) {
+    if (GRAB) return grabAdd(line);
     var warn = [];
-    var card = await findCard(line.name);
+    var card = await findCard(line.names && line.names.length ? line.names : [line.name]);
     if (!card) return { ok: false, why: 'not found on this page' };
     card.scrollIntoView({ block: 'center' });
     await sleep(350);
@@ -190,8 +250,12 @@
     if (!d || !d.ok) return showDone((d && d.error) || 'The bot did not send the order.');
     var lines = d.lines || [];
     if (!lines.length) return showDone('Nothing to add — nobody ordered in this round.');
-    for (var t = 0; t < 30 && !document.querySelector('.goods-item'); t++) await sleep(300);   // page still loading
+    for (var t = 0; t < 30 && !document.querySelector(GRAB ? '[class*="menuItem___"]' : '.goods-item'); t++) await sleep(300);   // page still loading
     await sleep(800);                                  // let the cart bar appear
+
+    if (GRAB && /Login\s*\/\s*Sign Up/i.test(document.body.innerText || '')) {
+      return showDone('Sign in to Grab first (Login/Sign Up at the top, and set your delivery address), then open the link from Telegram again.');
+    }
 
     // Something already in the cart? Ask first, so nothing is ordered twice.
     var inCart = cartCount();
@@ -216,7 +280,7 @@
       done.map(function (x) { return '✓ ' + desc(x.l) + (x.r.warn.length ? '<br><span style="color:#f5b544">&nbsp;&nbsp;⚠️ ' + esc(x.r.warn.join('; ')) + '</span>' : ''); }).join('<br>') +
       (bad.length ? '<br>' + bad.map(function (x) { return '<span style="color:#ff8a80">✗ ' + desc(x.l) + ' — ' + esc(x.r.why) + '</span>'; }).join('<br>') : '') +
       (d.notes && d.notes.length ? '<br><br>📝 Notes for the shop: ' + esc(d.notes.join(' · ')) : '') +
-      '</div><div style="margin-top:8px;color:#9fb0c0;font-size:13px">Check the cart, then tap Payment yourself.</div>' + closeBtn();
+      '</div><div style="margin-top:8px;color:#9fb0c0;font-size:13px">' + (GRAB ? 'Check the basket, then tap Review Order yourself.' : 'Check the cart, then tap Payment yourself.') + '</div>' + closeBtn();
     say(html);
     wireClose();
   })();
