@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Order Bot — Fill cart (E-Get, Grab)
 // @description  Adds the team's round to your E-Get or Grab cart. Runs only on links from the Order Bot (#ob=…). You still check the cart and pay yourself.
-// @version      1.1
+// @version      1.2
 // @match        https://takeaway.e-gets.com/*
 // @match        https://food.grab.com/*
 // @run-at       document-idle
@@ -57,7 +57,17 @@
 
   var GRAB = /(^|\.)food\.grab\.com$/.test(location.hostname);
   function cartCount() {
-    if (GRAB) return Number(txt(document.querySelector('[class*="FoodCartTip"]')) || 0);
+    if (GRAB) {
+      // Wide screens show a number on the bag (FoodCartTip); the phone layout does not,
+      // so also add up the numbers on the dish cards (each dish counted once).
+      var tip = Number(txt(document.querySelector('[class*="FoodCartTip"]')) || 0), seen = {}, sum = 0;
+      [].forEach.call(document.querySelectorAll('[class*="menuItem___"]'), function (mi) {
+        var n = Number(txt(mi.querySelector('[class*="quickAdder"] .quantity')) || 0);
+        var k = low(txt(mi.querySelector('[class*="itemNameTitle"]')));
+        if (n && !(k in seen)) { seen[k] = 1; sum += n; }
+      });
+      return Math.max(tip, sum);
+    }
     var m = (document.body.innerText || '').match(/(\d+)\s*Items?\s*Discount/i); return m ? Number(m[1]) : 0;
   }
 
@@ -75,9 +85,32 @@
     [].forEach.call(document.querySelectorAll('.ant-modal-close, [aria-label="Close"], [class*="closeButton"]'), function (b) { if (visible(b)) b.click(); });
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
   }
+  /** How many of this dish the page says are in the basket (all copies of the card). */
+  function grabQty(names) {
+    var want = (names || []).map(low).filter(Boolean), best = 0;
+    [].forEach.call(document.querySelectorAll('[class*="menuItem___"]'), function (mi) {
+      if (want.indexOf(low(txt(mi.querySelector('[class*="itemNameTitle"]')))) === -1) return;
+      var n = Number(txt(mi.querySelector('[class*="quickAdder"] .quantity')) || 0);
+      if (n > best) best = n;
+    });
+    return best;
+  }
+  function grabDialogOpen() {
+    return [].some.call(document.querySelectorAll('[role="dialog"], .ant-modal-wrap, [class*="Modal___"], [class*="modal___"]'), visible);
+  }
+  /** Tap, then wait up to 2 s for the dish's number (or the basket) to go up. */
+  async function grabTapAndWait(tap, names, before, cartBefore) {
+    tap.click();
+    for (var w = 0; w < 10; w++) {
+      await sleep(200);
+      if (grabQty(names) > before || cartCount() > cartBefore) return true;
+    }
+    return false;
+  }
   async function grabAdd(line) {
     var warn = [];
     var names = (line.names && line.names.length ? line.names : [line.name]);
+    var want = Number(line.qty) || 1;
     var card = grabCard(names);
     for (var t = 0; !card && t < 10; t++) {                   // long menus draw as you scroll
       window.scrollBy(0, innerHeight); await sleep(300); card = grabCard(names);
@@ -89,29 +122,32 @@
     var qa = card.querySelector('[class*="quickAdder"]');
     var btn = qa && qa.querySelector('[class*="quickAddButton"]');
     if (!btn) return { ok: false, why: 'no add button' };
-    var have = Number(txt(qa.querySelector('.quantity')) || 0);
-    var todo = Number(line.qty) || 1;
-    if (!have) {
-      var before = cartCount();
-      btn.click();
-      await sleep(1300);
-      if (cartCount() === before) {                           // a choices window (or a question) opened instead
-        grabCloseDialogs();
-        return { ok: false, why: 'this dish asks for choices — add it yourself' };
+
+    var start = grabQty(names), added = 0;
+    // First one: the + button.
+    if (!start) {
+      var ok = await grabTapAndWait(btn, names, 0, cartCount());
+      if (!ok) {
+        if (grabDialogOpen()) { grabCloseDialogs(); return { ok: false, why: 'this dish asks for choices — add it yourself' }; }
+        return { ok: false, why: 'Grab did not add it — try adding it yourself' };
       }
-      todo--;
+      added = 1;
     }
-    for (var q = 0; q < todo; q++) {
-      var inc = qa.querySelector('.btn.inc');
-      if (!inc) { btn.click(); await sleep(500); inc = qa.querySelector('.btn.inc'); }
-      if (!inc) { warn.push('could only add ' + (Number(line.qty) - todo + q) + ' — fix the number in the basket'); break; }
-      inc.click();
-      await sleep(900);
+    // More: the + of the stepper (it opens when you tap the number).
+    while (added < want) {
+      var now = grabQty(names);
+      var inc = [].filter.call(qa.querySelectorAll('.btn.inc'), visible)[0];
+      if (!inc) { btn.click(); await sleep(600); inc = [].filter.call(qa.querySelectorAll('.btn.inc'), visible)[0]; }
+      if (!inc) { if (grabDialogOpen()) grabCloseDialogs(); break; }
+      if (!(await grabTapAndWait(inc, names, now, cartCount()))) break;
+      added++;
     }
+    if (!added) return { ok: false, why: 'Grab did not add it — try adding it yourself' };
+    if (added < want) warn.push('added ' + added + ' of ' + want + ' — change it to ' + (start + want) + ' in the basket');
     if (line.opts || (line.sugar !== '' && line.sugar !== undefined && line.sugar !== null)) {
       warn.push('choices (' + [line.opts, line.sugar !== '' && line.sugar !== undefined ? 'sugar ' + line.sugar : ''].filter(Boolean).join(', ') + ') not set — check in the basket');
     }
-    return { ok: true, warn: warn };
+    return { ok: true, warn: warn, added: added };
   }
   function ask(html, yes, no) {
     return new Promise(function (done) {
@@ -206,6 +242,39 @@
     });
   }
 
+  // E-Get's ADD TO CART *sets* the quantity of that drink + choices (it does not
+  // add to it), and the pop-up remembers the last quantity used. So we keep a
+  // tally per drink + choices and set the pop-up to the exact running total.
+  var skuDone = {};
+  function popInput(pop) {
+    var plus = pop.querySelector('.stepper-plus');
+    for (var el = plus && plus.parentElement, up = 0; el && up < 3; el = el.parentElement, up++) {
+      var i = el.querySelector('input:not([type="text"][placeholder]), .stepper-input, [class*="stepper"] input');
+      if (i) return i;
+      var n = [].filter.call(el.querySelectorAll('*'), function (e) { return !e.children.length && /^\d+$/.test(txt(e)); })[0];
+      if (n) return n;
+    }
+    return null;
+  }
+  function popQty(pop) { var i = popInput(pop); if (!i) return null; var v = i.value !== undefined && i.tagName === 'INPUT' ? i.value : txt(i); return Number(v) || 0; }
+  async function setPopQty(pop, target) {
+    for (var k = 0; k < 40; k++) {
+      var v = popQty(pop);
+      if (v === null || v === target) return v;
+      var b = pop.querySelector(v < target ? '.stepper-plus' : '.stepper-minus');
+      if (!b) return v;
+      b.click();
+      await sleep(120);
+    }
+    return popQty(pop);
+  }
+  function popSig(pop, name) {
+    var on = [].map.call(pop.querySelectorAll('.van-cell'), function (c) {
+      return c.querySelector('.van-radio__icon--checked, .van-checkbox__icon--checked') ? low(txt(c.querySelector('.van-cell__title'))) : null;
+    }).filter(Boolean).sort();
+    return low(name) + '|' + on.join(',');
+  }
+
   async function addLine(line) {
     if (GRAB) return grabAdd(line);
     var warn = [];
@@ -221,8 +290,16 @@
       await sleep(250);
       chooseOptions(pop, line, warn);
       await sleep(200);
-      var plus = pop.querySelector('.stepper-plus');
-      for (var q = 1; q < line.qty && plus; q++) { plus.click(); await sleep(150); }
+      var sig = popSig(pop, line.name);
+      var target = (skuDone[sig] || 0) + (Number(line.qty) || 1);
+      var got = await setPopQty(pop, target);
+      if (got === null) {                              // no number box: fall back to tapping + from 1
+        var plus = pop.querySelector('.stepper-plus');
+        for (var q = 1; q < line.qty && plus; q++) { plus.click(); await sleep(150); }
+      } else if (got !== target) {
+        warn.push('quantity box shows ' + got + ', wanted ' + target + ' — check it in the cart');
+      }
+      var cartBefore = cartCount();
       var add = [].filter.call(pop.querySelectorAll('button'), function (b) { return /add.?to.?cart/i.test(txt(b)) || /add-cart/.test(b.className); })[0];
       if (!add) return { ok: false, why: 'no ADD TO CART button' };
       add.click();
@@ -231,6 +308,12 @@
         var x = [].filter.call(document.querySelectorAll('.van-popup__close-icon'), visible)[0];
         if (x) x.click();
         return { ok: false, why: 'the shop needs a choice I could not make' };
+      }
+      skuDone[sig] = target;
+      await sleep(600);
+      var grew = cartCount() - cartBefore;
+      if (cartBefore + grew > 0 && grew !== (Number(line.qty) || 1)) {
+        warn.push('the cart went up by ' + grew + ', not ' + line.qty + ' — check this drink in the cart');
       }
     } else {
       var p2 = card.querySelector('.stepper-plus');
