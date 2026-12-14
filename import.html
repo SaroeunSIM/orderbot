@@ -201,7 +201,7 @@
     if (!name) { out.innerHTML = '<div class="err">Give the shop a name.</div>'; return; }
     if (S.shopId === 'new' && !S.kind) { out.innerHTML = '<div class="err">Choose ☕ Coffee, 🍱 Lunch or Both.</div>'; return; }
     var items = data.items.filter(function (i) { return i._on && String(i.name).trim(); }).map(function (i) {
-      return { category: i.category, name: String(i.name).trim(), desc: i.desc, price: i.price, was: i.was, currency: i.currency,
+      return { category: i.category, name: String(i.name).trim(), desc: i.desc, price: i.price, was: i.was, limit: i.limit || 0, currency: i.currency,
                image: i.image, available: allSold ? true : !i._sold, options: i.options || [] };
     });
     btn.disabled = true; btn.textContent = 'Importing…'; out.innerHTML = '';

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Order Bot — Fill cart (E-Get, Grab)
 // @description  Adds the team's round to your E-Get or Grab cart. Runs only on links from the Order Bot (#ob=…). You still check the cart and pay yourself.
-// @version      1.2
+// @version      1.3
 // @match        https://takeaway.e-gets.com/*
 // @match        https://food.grab.com/*
 // @run-at       document-idle
@@ -147,6 +147,7 @@
     if (line.opts || (line.sugar !== '' && line.sugar !== undefined && line.sugar !== null)) {
       warn.push('choices (' + [line.opts, line.sugar !== '' && line.sugar !== undefined ? 'sugar ' + line.sugar : ''].filter(Boolean).join(', ') + ') not set — check in the basket');
     }
+    if (line.limit && want > line.limit) warn.push('promo price is for ' + line.limit + ' only — check the basket');
     return { ok: true, warn: warn, added: added };
   }
   function ask(html, yes, no) {
@@ -322,6 +323,7 @@
       if (line.sugar !== '' && line.sugar !== undefined && line.sugar !== null) warn.push('this item has no sugar option — ask the shop in the note if needed');
     }
     await sleep(500);
+    if (line.limit && line.qty > line.limit) warn.push('promo price is for ' + line.limit + ' only — check the cart charges the rest at full price');
     return { ok: true, warn: warn };
   }
 

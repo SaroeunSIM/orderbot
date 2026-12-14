@@ -60,6 +60,14 @@
   }
 
   function esc(s) { return String(s).replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
+  /** "Limited Purchase 1", "Limit 2", "Max 1 per order" → 1, 2, 1 (0 = no limit shown). */
+  function limitOf(el) {
+    var t = txt(el);
+    var m = t.match(/limit(?:ed)?\s*(?:purchase|qty|quantity|per\s*(?:order|user|person))?\s*[:x×]?\s*(\d{1,2})\b/i) ||
+            t.match(/\bmax(?:imum)?\.?\s*(\d{1,2})\s*(?:per\s*(?:order|user|person))/i) ||
+            t.match(/កំណត់\s*(\d{1,2})/);
+    return m ? Number(m[1]) : 0;
+  }
 
   // ---- GrabFood web (food.grab.com) -----------------------------------------
   async function readGrab() {
@@ -86,7 +94,7 @@
         if (!items[key]) order.push(key);
         items[key] = {
           category: cat, name: n, desc: txt(q(mi, 'itemDescription')),
-          price: num(priceTxt), was: origEl ? num(txt(origEl)) : '', currency: cur,
+          price: num(priceTxt), was: origEl ? num(txt(origEl)) : '', currency: cur, limit: limitOf(mi),
           image: img ? (img.currentSrc || img.src || '') : '',
           available: !/disable/i.test(String(mi.className)), options: []
         };
@@ -123,7 +131,7 @@
         var prev = items[key];
         items[key] = {
           category: cat, name: n, desc: '',
-          price: num(priceTxt), was: num(txt(p.querySelector('.lineThrough'))),
+          price: num(priceTxt), was: num(txt(p.querySelector('.lineThrough'))), limit: limitOf(p),
           currency: /\$/.test(priceTxt) ? 'USD' : 'KHR',
           image: (img && /^https?:/.test(img.currentSrc || img.src) ? (img.currentSrc || img.src) : '') || (prev && prev.image) || '',
           available: !/sold out|out of stock|unavailable/i.test(p.textContent), options: []
@@ -176,7 +184,7 @@
         if (!items[key]) order.push(key);
         items[key] = {
           category: cat, name: n, desc: txt(g.querySelector('.goods-small-title')),
-          price: price, was: num(txt(g.querySelector('del'))), currency: /៛|riel/i.test(sym) ? 'KHR' : 'USD',
+          price: price, was: num(txt(g.querySelector('del'))), currency: /៛|riel/i.test(sym) ? 'KHR' : 'USD', limit: limitOf(g),
           image: img ? (img.dataset.src || img.currentSrc || img.src || '') : '',
           available: !soldOut, options: [], _el: /SELECT/.test(g.textContent) ? g : null
         };
